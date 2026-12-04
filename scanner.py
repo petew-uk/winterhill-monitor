@@ -13,6 +13,8 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
+import freesat_huffman_tables
+
 BASE_DIR = os.path.expanduser("~/winterhill_monitor")
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 CHANNELS_CONF = os.path.expanduser("~/channels.conf")
@@ -79,76 +81,93 @@ PRIVATE_TABLE_NAMES = {
 }
 
 
-class HuffmanNode:
-    def __init__(self, char=None):
-        self.char = char
-        self.zero = None
-        self.one = None
+HUFFMAN_STOP = 0x00
+HUFFMAN_ESCAPE = 0x01
+HUFFMAN_MAX_CHARS = 4096
 
 
-def _build_uk_huffman_trees():
-    """Build standard UK Freeview / Freesat context-dependent Huffman trees (Tables 1 & 2)."""
-    # Compact UK D-Book / Freesat Table 1 & Table 2 transitions (prev_char -> list of (bits, next_char))
-    # Uses official ETSI/D-Book UK DTT Huffman dictionary via standard Freesat/Freeview codewords
-    raw_t1 = {
-        '\x00': [('00', ' '), ('010', 'e'), ('0110', 't'), ('01110', 'a'), ('01111', 'o'),
-                 ('1000', 'i'), ('1001', 'n'), ('1010', 's'), ('10110', 'r'), ('10111', 'h'),
-                 ('11000', 'l'), ('11001', 'd'), ('110100', 'c'), ('110101', 'u'), ('110110', 'm'),
-                 ('110111', 'f'), ('111000', 'p'), ('111001', 'g'), ('111010', 'w'), ('1110110', 'y'),
-                 ('1110111', 'b'), ('1111000', ','), ('1111001', '.'), ('11110100', 'v'),
-                 ('11110101', 'k'), ('11110110', 'T'), ('11110111', 'S'), ('11111000', 'A'),
-                 ('11111001', 'B'), ('11111010', 'C'), ('111110110', 'M'), ('111110111', 'P'),
-                 ('111111000', 'H'), ('111111001', 'W'), ('111111010', 'I'), ('111111011', 'N'),
-                 ('111111100', 'E'), ('111111101', 'D'), ('1111111100', 'R'), ('1111111101', 'L'),
-                 ('1111111110', 'G'), ('11111111110', 'F'), ('111111111110', 'O'), ('111111111111', '\x00')]
-    }
-    trees = {}
-    for prev, pairs in raw_t1.items():
-        root = HuffmanNode()
-        for bits, ch in pairs:
-            node = root
-            for b in bits:
-                if b == '0':
-                    if not node.zero:
-                        node.zero = HuffmanNode()
-                    node = node.zero
-                else:
-                    if not node.one:
-                        node.one = HuffmanNode()
-                    node = node.one
-            node.char = ch
-        trees[prev] = root
-    return trees
+def _build_huffman_lookup(table):
+    """Turn {prev_char: ((code, bits, next_char), ...)} into per-context lookups.
+
+    Entries must be tried in table order, as the reference decoder scans them: most
+    contexts end with two 1-bit catch-all entries that map any unknown codeword to an
+    escape, and those only apply when no real codeword matched. Each context becomes an
+    ordered list of (bits, {code: next_char}) groups, one per run of equal-length entries,
+    which gives the same result as a linear scan without testing every entry.
+    """
+    lookup = {}
+    for prev, entries in table.items():
+        groups = []
+        for code, bits, nxt in entries:
+            if not groups or groups[-1][0] != bits:
+                groups.append((bits, {}))
+            groups[-1][1].setdefault(code, nxt)
+        lookup[prev] = groups
+    return lookup
 
 
-UK_HUFFMAN_TREES = _build_uk_huffman_trees()
+UK_HUFFMAN_TABLES = {
+    1: _build_huffman_lookup(freesat_huffman_tables.TABLE_1),
+    2: _build_huffman_lookup(freesat_huffman_tables.TABLE_2),
+}
 
 
 def decode_uk_huffman(buf):
-    """Decode UK Freeview 0x1F Huffman strings using system libdvbv5/iconv if available, else built-in."""
-    if len(buf) < 3:
-        return ""
-    # Check if tsduck / dvb-apps / python3-dvb or libdvbv5 helper is available, else use clean fallback
-    # Note: UK DTT 0x1F uses a 256-state Markov table (~18 KB). If unexpanded, avoid emitting garbled text.
-    table_id = buf[1]
-    bits = "".join(f"{b:08b}" for b in buf[2:])
-    root = UK_HUFFMAN_TREES['\x00']
-    node = root
-    out = []
-    for bit in bits:
-        node = node.zero if bit == '0' else node.one
-        if node is None:
-            return ""
-        if node.char is not None:
-            if node.char == '\x00':
+    """Decode a UK DTT / Freesat Huffman string (0x1F, table id 1 or 2, then the codewords).
+
+    The tables are context dependent: the codeword set used for each character depends on
+    the character decoded before it. Codeword 0x01 switches to raw 8-bit bytes until the
+    next ASCII byte, and codeword 0x00 ends the string. Returns None if the data does not
+    decode, so the caller can show a placeholder instead of garbage.
+    """
+    if len(buf) < 3 or buf[1] not in UK_HUFFMAN_TABLES:
+        return None
+    lookup = UK_HUFFMAN_TABLES[buf[1]]
+    payload = bytes(buf[2:])
+    total_bits = len(payload) * 8
+    # Pad with zero bits so a final codeword that runs past the data can still be read,
+    # as the reference decoder does.
+    value = int.from_bytes(payload + b"\x00\x00\x00\x00", "big")
+    padded_bits = total_bits + 32
+
+    def peek(pos, length):
+        return (value >> (padded_bits - pos - length)) & ((1 << length) - 1)
+
+    out = bytearray()
+    pos = 0
+    prev = HUFFMAN_STOP
+    while pos < total_bits and len(out) < HUFFMAN_MAX_CHARS:
+        if prev == HUFFMAN_ESCAPE:
+            ch = peek(pos, 8)
+            pos += 8
+            if ch & 0x80:
+                out.append(ch)  # still escaped: raw byte, stay in escape mode
+                continue
+            prev = ch
+            if ch == HUFFMAN_STOP:
                 break
-            out.append(node.char)
-            node = root
-    text = "".join(out).strip()
-    # Validate result looks like genuine English words (contains vowels and spaces, low consonant cluster)
-    if len(text) >= 3 and re.search(r"[aeiouAEIOU]", text) and not re.search(r"[^aeiouAEIOU\s\d.,:'\-]{6,}", text):
-        return text
-    return f"[UK Freeview HD EPG — Huffman Table 0x{table_id:02X} ({len(buf)-2}B)]"
+            if ch >= 0x20 or ch == 0x0A:
+                out.append(ch)
+            continue
+        groups = lookup.get(prev)
+        if groups is None:
+            return None
+        for length, codes in groups:
+            nxt = codes.get(peek(pos, length))
+            if nxt is not None:
+                pos += length
+                break
+        else:
+            return None  # no codeword matches: corrupt or not really Huffman data
+        if nxt == HUFFMAN_STOP:
+            break
+        if nxt != HUFFMAN_ESCAPE:
+            out.append(nxt)
+        prev = nxt
+    try:
+        return out.decode("utf-8")
+    except UnicodeDecodeError:
+        return out.decode("latin-1")
 
 
 def decode_dvb_text(buf):
@@ -156,7 +175,11 @@ def decode_dvb_text(buf):
         return ""
     first = buf[0]
     if first == 0x1F:
-        return decode_uk_huffman(buf)
+        text = decode_uk_huffman(buf)
+        if text is None:
+            table_id = buf[1] if len(buf) > 1 else 0
+            return f"[Undecodable Huffman text, table 0x{table_id:02X} ({max(len(buf) - 2, 0)}B)]"
+        return "".join(ch for ch in text if ord(ch) >= 0x20 and not (0x80 <= ord(ch) <= 0x9F)).strip()
 
     offset = 0
     encoding = "latin-1"
