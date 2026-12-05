@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 import datetime
 import html
+import ipaddress
 import json
+import logging
+import logging.handlers
 import os
-import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import re
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE_DIR = os.path.expanduser("~/winterhill_monitor")
 STATIC_DIR = os.path.join(BASE_DIR, "static")
@@ -12,12 +17,95 @@ LATEST_JSON = os.path.join(STATIC_DIR, "latest.json")
 PSI_SI_JSON = os.path.join(STATIC_DIR, "psi_si.json")
 ACCESS_LOG = os.path.join(BASE_DIR, "access.log")
 
+# cloudflared runs on the same host, so listen on loopback only by default.
+# Listens on every interface (the LAN dashboard) by default; set
+# WINTERHILL_BIND=127.0.0.1 to keep it on this machine only, e.g. behind a proxy.
+BIND_HOST = os.environ.get("WINTERHILL_BIND", "0.0.0.0")
+BIND_PORT = int(os.environ.get("WINTERHILL_PORT", "8080"))
+
+# Only these files are ever served from /static/.
+STATIC_FILES = {"signal_chart.png", "cn_chart.png"}
+
+# Refuse to parse state files beyond this size (protects against a hostile
+# off-air stream inflating psi_si.json).
+MAX_JSON_BYTES = 32 * 1024 * 1024
+
+ACCESS_LOG_MAX_BYTES = 5 * 1024 * 1024
+ACCESS_LOG_BACKUPS = 3
+
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": (
+        "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; "
+        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    ),
+}
+
+_json_cache = {}
+_json_lock = threading.Lock()
+
+_access_logger = logging.getLogger("winterhill.access")
+_access_logger.propagate = False
+_access_logger.setLevel(logging.INFO)
+_UNPRINTABLE_RE = re.compile(r"[^\x20-\x7e]")
+
 
 def load_json(path, fallback):
-    if os.path.exists(path):
+    """Load a scanner state file, cached by mtime/size.
+
+    A missing, oversized, partially written or corrupt file never raises: the
+    last good copy is returned if there is one, else the fallback.
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return fallback
+    key = (st.st_mtime_ns, st.st_size)
+    with _json_lock:
+        cached = _json_cache.get(path)
+    if cached and cached[0] == key:
+        return cached[1]
+    last_good = cached[1] if cached else fallback
+    if st.st_size > MAX_JSON_BYTES:
+        return last_good
+    try:
         with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return fallback
+            data = json.load(f)
+    except (OSError, ValueError):
+        return last_good
+    with _json_lock:
+        _json_cache[path] = (key, data)
+    return data
+
+
+def static_version(name):
+    """Cache-busting token that only changes when the file itself changes."""
+    try:
+        return int(os.stat(os.path.join(STATIC_DIR, name)).st_mtime)
+    except OSError:
+        return 0
+
+
+def setup_access_log():
+    handler = logging.handlers.RotatingFileHandler(
+        ACCESS_LOG, maxBytes=ACCESS_LOG_MAX_BYTES, backupCount=ACCESS_LOG_BACKUPS, encoding="utf-8"
+    )
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    _access_logger.addHandler(handler)
+
+
+def _clean(value, limit):
+    """Strip control/non-ASCII characters and truncate a value before logging."""
+    return _UNPRINTABLE_RE.sub("?", str(value))[:limit]
+
+
+def _is_loopback(addr):
+    try:
+        return ipaddress.ip_address(addr).is_loopback
+    except ValueError:
+        return False
 
 
 def layout_page(title, active_path, last_time, tdt_time, tot_time, body_html):
@@ -139,7 +227,6 @@ def page_overview():
     data = load_json(LATEST_JSON, {"last_scan_time": "No scan recorded yet", "tdt_time": None, "tot_time": None, "results": []})
     last_time = data.get("last_scan_time", "Unknown")
     results = data.get("results", [])
-    cache_bust = int(time.time())
 
     mux_rows = ""
     mux_dropdowns = ""
@@ -207,8 +294,8 @@ def page_overview():
 
     body = f"""
     <div class="charts">
-        <div class="card"><img src="/static/signal_chart.png?t={cache_bust}" alt="Signal dBm Bar Chart"></div>
-        <div class="card"><img src="/static/cn_chart.png?t={cache_bust}" alt="C/N Bar Chart"></div>
+        <div class="card"><img src="/static/signal_chart.png?t={static_version('signal_chart.png')}" alt="Signal dBm Bar Chart"></div>
+        <div class="card"><img src="/static/cn_chart.png?t={static_version('cn_chart.png')}" alt="C/N Bar Chart"></div>
     </div>
 
     <div class="card">
@@ -309,16 +396,19 @@ def page_pmt():
     psi = load_json(PSI_SI_JSON, {"last_scan_time": "No scan recorded yet", "tdt_time": None, "tot_time": None, "muxes": []})
     sections = ""
     for m in psi.get("muxes", []):
+        # Decoded private sections are stored once per PID (not copied into every stream).
+        priv_by_pid = {p.get("pid"): p.get("tables", []) for p in m.get("private_sections", [])}
         pmt_cards = ""
         for pmt in m.get("pmt", []):
             s_rows = ""
             for st in pmt.get("streams", []):
                 desc_html = html.escape(st["description"])
                 if st.get("stream_type") == 0x05:
-                    priv_body = render_private_tables_html(st.get("private_decoded", []))
+                    priv_tables = st.get("private_decoded") or priv_by_pid.get(st.get("es_pid"), [])
+                    priv_body = render_private_tables_html(priv_tables)
                     desc_html += f"""
                     <details class="inline-priv">
-                        <summary>Inspect Private Section ({len(st.get('private_decoded', []))} table(s)) &#9662;</summary>
+                        <summary>Inspect Private Section ({len(priv_tables)} table(s)) &#9662;</summary>
                         {priv_body}
                     </details>"""
 
@@ -596,7 +686,7 @@ def page_about():
             </li>
             <li>
                 <strong>Custom Python 3 Telemetry &amp; PSI/SI Parser (<code>scanner.py</code> &amp; <code>matplotlib</code>):</strong>
-                Reads an 8.5-second raw <code>.ts</code> capture from <code>dvr0</code> per multiplex and synchronizes on <code>0x47</code> 188-byte packet boundaries:
+                Reads a raw <code>.ts</code> capture (8.5 seconds by default, set by <code>WINTERHILL_CAPTURE_SECONDS</code>) from <code>dvr0</code> per multiplex and synchronizes on <code>0x47</code> 188-byte packet boundaries:
                 <ul>
                     <li><strong>Bitrate Metering:</strong> Counts packets per PID over a monotonic clock window to calculate exact total multiplex capacity (Mbps), <code>0x1FFF</code> null-packet stuffing headroom, and individual A/V service bitrates (isolating audio/video elementary streams from shared MHEG/DSM-CC carousels).</li>
                     <li><strong>PSI/SI Section Reassembly:</strong> Reconstructs multi-packet MPEG sections to decode the <strong>PAT (<code>0x0000</code>)</strong>, <strong>PMT</strong>, <strong>NIT (<code>0x0010</code> — frequencies, guard intervals, code rates, and UK LCNs)</strong>, <strong>SDT (<code>0x0011</code> — service names, providers, and running status)</strong>, <strong>EIT Now &amp; Next (<code>0x0012</code> — including UK Freeview HD <code>0x1F</code> context-dependent Huffman EPG decompression via <code>freesat_huffman_tables.py</code>)</strong>, <strong>TDT/TOT (<code>0x0014</code> — UTC and UK local time offsets)</strong>, and <strong>Private Sections (<code>0x05</code> — HbbTV AIT URLs &amp; signaling)</strong>.</li>
@@ -628,64 +718,94 @@ def page_about():
     return layout_page("About", "/about", data.get("last_scan_time", "Unknown"), data.get("tdt_time"), data.get("tot_time"), body)
 
 
+ROUTES = {
+    "/": page_overview,
+    "/pat": page_pat,
+    "/pmt": page_pmt,
+    "/nit": page_nit,
+    "/sdt": page_sdt,
+    "/epg": page_epg,
+    "/pids": page_pids,
+    "/about": page_about,
+}
+
+
 class MonitorHandler(BaseHTTPRequestHandler):
+    # Drop connections that stall instead of blocking a worker forever.
+    timeout = 10
+
+    def _send_body(self, status, content_type, body, cache_control=None):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        if cache_control:
+            self.send_header("Cache-Control", cache_control)
+        for name, value in SECURITY_HEADERS.items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
+        try:
+            self._handle_get()
+        except Exception as exc:
+            print(f"Error serving {_clean(self.path, 200)}: {exc!r}", file=sys.stderr)
+            try:
+                self.send_error(503)
+            except Exception:
+                pass
+
+    def _handle_get(self):
         path = self.path.split("?")[0]
         if path == "/robots.txt":
-            body = b"User-agent: *\nDisallow: /\n"
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._send_body(200, "text/plain; charset=utf-8", b"User-agent: *\nDisallow: /\n")
             return
 
-        routes = {
-            "/": page_overview,
-            "/pat": page_pat,
-            "/pmt": page_pmt,
-            "/nit": page_nit,
-            "/sdt": page_sdt,
-            "/epg": page_epg,
-            "/pids": page_pids,
-            "/about": page_about,
-        }
-        if path in routes:
-            content = routes[path]().encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(content)))
-            self.end_headers()
-            self.wfile.write(content)
-        elif path.startswith("/static/"):
-            rel = path.lstrip("/")
-            file_path = os.path.join(BASE_DIR, rel)
-            if os.path.isfile(file_path) and file_path.endswith(".png"):
-                with open(file_path, "rb") as f:
-                    img = f.read()
-                self.send_response(200)
-                self.send_header("Content-Type", "image/png")
-                self.send_header("Cache-Control", "public, max-age=60")
-                self.send_header("Content-Length", str(len(img)))
-                self.end_headers()
-                self.wfile.write(img)
-            else:
-                self.send_error(404)
-        else:
-            self.send_error(404)
+        if path in ROUTES:
+            content = ROUTES[path]().encode("utf-8")
+            self._send_body(200, "text/html; charset=utf-8", content, cache_control="no-cache")
+            return
+
+        if path.startswith("/static/"):
+            name = path[len("/static/"):]
+            if name in STATIC_FILES:
+                try:
+                    with open(os.path.join(STATIC_DIR, name), "rb") as f:
+                        img = f.read()
+                except OSError:
+                    img = None
+                if img is not None:
+                    self._send_body(200, "image/png", img, cache_control="public, max-age=60")
+                    return
+
+        self.send_error(404)
 
     def log_message(self, format, *args):
+        if not _access_logger.handlers:
+            return
         try:
             ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            client_ip = self.headers.get("CF-Connecting-IP", self.client_address[0])
-            country = self.headers.get("CF-IPCountry", "LAN")
-            with open(ACCESS_LOG, "a", encoding="utf-8") as lf:
-                lf.write(f"[{ts}] {client_ip} ({country}) {self.command} {self.path}\n")
+            peer = self.client_address[0]
+            client_ip, country = peer, "LAN"
+            headers = getattr(self, "headers", None)
+            # Only trust Cloudflare's headers when the request came from the local tunnel daemon.
+            if headers is not None and _is_loopback(peer):
+                client_ip = headers.get("CF-Connecting-IP", peer)
+                country = headers.get("CF-IPCountry", "LAN")
+            _access_logger.info(
+                "[%s] %s (%s) %s %s",
+                ts,
+                _clean(client_ip, 64),
+                _clean(country, 8),
+                _clean(getattr(self, "command", "-"), 16),
+                _clean(getattr(self, "path", "-"), 512),
+            )
         except Exception:
             pass
 
 
 if __name__ == "__main__":
-    server = HTTPServer(("0.0.0.0", 8080), MonitorHandler)
-    print("Winter Hill Monitor Webpage running on http://0.0.0.0:8080")
+    setup_access_log()
+    server = ThreadingHTTPServer((BIND_HOST, BIND_PORT), MonitorHandler)
+    print(f"Winter Hill Monitor Webpage running on http://{BIND_HOST}:{BIND_PORT}")
     server.serve_forever()

@@ -7,11 +7,14 @@ import re
 import signal
 import sqlite3
 import subprocess
+import sys
+import tempfile
 import time
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import numpy as np
 
 import freesat_huffman_tables
 
@@ -23,6 +26,56 @@ CSV_PATH = os.path.join(BASE_DIR, "winterhill_history.csv")
 LATEST_JSON = os.path.join(STATIC_DIR, "latest.json")
 PSI_SI_JSON = os.path.join(STATIC_DIR, "psi_si.json")
 LCN_CACHE_JSON = os.path.join(STATIC_DIR, "lcn_cache.json")
+LOCK_PATH = os.path.join(BASE_DIR, ".scan.lock")
+
+TS_PACKET = 188
+
+DEFAULT_CAPTURE_SECONDS = 8.5
+MIN_CAPTURE_SECONDS = 1.0
+# The whole capture is read into memory (~5 MB/s for a 40 Mbit/s multiplex), and
+# 7 multiplexes must fit in the 10-minute sweep interval.
+MAX_CAPTURE_SECONDS = 60.0
+
+
+def capture_seconds_from_env():
+    """How long to record each multiplex, from WINTERHILL_CAPTURE_SECONDS.
+
+    The default of 8.5 s catches the NIT, TDT/TOT and EIT now/next carousels, some of
+    which repeat only every few seconds. Raise it to catch tables sent less often. Bad
+    values fall back to the default, and the range is clamped so a typo can't exhaust
+    memory or overrun the sweep interval.
+    """
+    raw = os.environ.get("WINTERHILL_CAPTURE_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_CAPTURE_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        print(f"Ignoring WINTERHILL_CAPTURE_SECONDS={raw!r}: not a number; using {DEFAULT_CAPTURE_SECONDS}s")
+        return DEFAULT_CAPTURE_SECONDS
+    if value != value:  # NaN
+        return DEFAULT_CAPTURE_SECONDS
+    clamped = min(max(value, MIN_CAPTURE_SECONDS), MAX_CAPTURE_SECONDS)
+    if clamped != value:
+        print(f"WINTERHILL_CAPTURE_SECONDS={raw} is outside {MIN_CAPTURE_SECONDS}-{MAX_CAPTURE_SECONDS}s; using {clamped}s")
+    return clamped
+
+
+CAPTURE_SECONDS = capture_seconds_from_env()
+
+# Upper bounds on what one off-air capture may contribute to the JSON output.
+# A real Winter Hill multiplex is far below all of these; they stop a hostile
+# or corrupt stream from inflating psi_si.json, memory use and the dashboard.
+MAX_PROGRAMS_PER_MUX = 256
+MAX_STREAMS_PER_PMT = 64
+MAX_SDT_ENTRIES = 512
+MAX_NIT_TRANSPORTS = 512
+MAX_LCN_ENTRIES = 2048
+MAX_EPG_SERVICES = 512
+MAX_PRIVATE_ITEMS_PER_PID = 32
+MAX_PRIVATE_STRINGS = 12
+MAX_TEXT_CHARS = 256
+MAX_SYNOPSIS_CHARS = 1000
 
 MUXES = [
     {"name": "COM4",  "uhf": 29, "freq": 538000000, "system": "DVB-T"},
@@ -190,7 +243,70 @@ def decode_dvb_text(buf):
         elif first == 0x10 and len(buf) >= 3:
             offset = 3
     text = buf[offset:].decode(encoding, errors="ignore")
-    return "".join(ch for ch in text if ord(ch) >= 0x20 and not (0x80 <= ord(ch) <= 0x9F)).strip()
+    return "".join(ch for ch in text if ord(ch) >= 0x20 and not (0x80 <= ord(ch) <= 0x9F)).strip()[:MAX_TEXT_CHARS]
+
+
+def _build_crc32_mpeg_table():
+    table = []
+    for i in range(256):
+        crc = i << 24
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x04C11DB7) if crc & 0x80000000 else (crc << 1)
+            crc &= 0xFFFFFFFF
+        table.append(crc)
+    return table
+
+
+_CRC32_MPEG_TABLE = _build_crc32_mpeg_table()
+
+
+def crc32_mpeg(data):
+    crc = 0xFFFFFFFF
+    table = _CRC32_MPEG_TABLE
+    for b in data:
+        crc = ((crc << 8) & 0xFFFFFFFF) ^ table[((crc >> 24) ^ b) & 0xFF]
+    return crc
+
+
+def section_crc_ok(sec):
+    """MPEG-2 CRC32 over a whole section (including its CRC field) is zero when intact."""
+    return len(sec) >= 4 and crc32_mpeg(sec) == 0
+
+
+def _atomic_replace(tmp_path, final_path):
+    os.chmod(tmp_path, 0o644)
+    os.replace(tmp_path, final_path)
+
+
+def atomic_write_json(path, obj, indent=2):
+    """Write JSON so readers only ever see a complete file; a failed write keeps the old one."""
+    fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, indent=indent)
+            f.flush()
+            os.fsync(f.fileno())
+        _atomic_replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_savefig(fig, path):
+    fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-", suffix=".png")
+    os.close(fd)
+    try:
+        fig.savefig(tmp_path, format="png")
+        _atomic_replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def init_db():
@@ -237,10 +353,9 @@ def load_lcn_cache():
 
 def save_lcn_cache(lcn_cache):
     try:
-        with open(LCN_CACHE_JSON, "w", encoding="utf-8") as f:
-            json.dump({str(k): v for k, v in sorted(lcn_cache.items())}, f, indent=2)
-    except Exception:
-        pass
+        atomic_write_json(LCN_CACHE_JSON, {str(k): v for k, v in sorted(lcn_cache.items())})
+    except Exception as exc:
+        print(f"Warning: could not save LCN cache: {exc}", file=sys.stderr)
 
 
 def map_channels_from_conf():
@@ -300,40 +415,72 @@ def decode_mjd_utc(mjd_bytes):
     return f"{year:04d}-{month:02d}-{day:02d} {hh:02d}:{mm:02d}:{ss:02d} UTC"
 
 
-def extract_sections(ts_data, target_pids):
+def split_packets(raw, window=65536):
+    """Split a capture into 188-byte packets as an (N, 188) uint8 array plus their PIDs.
+
+    Resynchronises on 0x47 exactly as a byte-by-byte scan would, but checks
+    sync bytes in bulk with numpy instead of looping in Python.
+    """
+    n = len(raw)
+    chunks = []
+    pos = raw.find(b"\x47")
+    while pos != -1 and pos + TS_PACKET <= n:
+        count = min((n - pos) // TS_PACKET, window)
+        block = np.frombuffer(raw, dtype=np.uint8, count=count * TS_PACKET, offset=pos).reshape(count, TS_PACKET)
+        bad = np.flatnonzero(block[:, 0] != 0x47)
+        if bad.size == 0:
+            chunks.append(block)
+            pos += count * TS_PACKET
+            continue
+        first_bad = int(bad[0])
+        if first_bad:
+            chunks.append(block[:first_bad])
+        pos = raw.find(b"\x47", pos + first_bad * TS_PACKET + 1)
+
+    if chunks:
+        packets = np.concatenate(chunks) if len(chunks) > 1 else chunks[0]
+    else:
+        packets = np.zeros((0, TS_PACKET), dtype=np.uint8)
+    pids = ((packets[:, 1].astype(np.uint16) & 0x1F) << 8) | packets[:, 2]
+    return packets, pids
+
+
+def extract_sections(packets, pids, target_pids):
+    """Reassemble PSI/SI sections for the given PIDs, touching only their packets."""
     buffers = {pid: bytearray() for pid in target_pids}
     sections = {pid: [] for pid in target_pids}
     started = {pid: False for pid in target_pids}
 
-    idx = ts_data.find(b"\x47")
-    n = len(ts_data)
-    while idx != -1 and idx + 188 <= n:
-        if ts_data[idx] != 0x47:
-            idx = ts_data.find(b"\x47", idx + 1)
+    if not target_pids or len(pids) == 0:
+        return sections
+
+    for row in np.flatnonzero(np.isin(pids, list(target_pids))):
+        pkt = packets[row].tobytes()
+        if pkt[1] & 0x80:
+            # transport_error_indicator: the demodulator flagged this packet as corrupt
             continue
-        pkt = ts_data[idx:idx + 188]
         pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
-        if pid in buffers:
-            pusi = bool(pkt[1] & 0x40)
-            afc = (pkt[3] >> 4) & 0x03
-            if afc & 0x01:
-                pos = 4
-                if afc == 0x03:
-                    pos += 1 + pkt[4]
-                if pos < 188:
-                    payload = pkt[pos:]
-                    if pusi:
-                        ptr = payload[0]
-                        if started[pid] and ptr > 0 and 1 + ptr <= len(payload):
-                            buffers[pid].extend(payload[1:1 + ptr])
-                            _flush_sections(buffers[pid], sections[pid])
-                        buffers[pid] = bytearray(payload[1 + ptr:])
-                        started[pid] = True
-                        _flush_sections(buffers[pid], sections[pid])
-                    elif started[pid]:
-                        buffers[pid].extend(payload)
-                        _flush_sections(buffers[pid], sections[pid])
-        idx += 188
+        pusi = bool(pkt[1] & 0x40)
+        afc = (pkt[3] >> 4) & 0x03
+        if not afc & 0x01:
+            continue
+        pos = 4
+        if afc == 0x03:
+            pos += 1 + pkt[4]
+        if pos >= TS_PACKET:
+            continue
+        payload = pkt[pos:]
+        if pusi:
+            ptr = payload[0]
+            if started[pid] and ptr > 0 and 1 + ptr <= len(payload):
+                buffers[pid].extend(payload[1:1 + ptr])
+                _flush_sections(buffers[pid], sections[pid])
+            buffers[pid] = bytearray(payload[1 + ptr:])
+            started[pid] = True
+            _flush_sections(buffers[pid], sections[pid])
+        elif started[pid]:
+            buffers[pid].extend(payload)
+            _flush_sections(buffers[pid], sections[pid])
     return sections
 
 
@@ -466,12 +613,14 @@ def decode_private_sections(secs):
     decoded_items = []
     seen_sigs = set()
     for sec in secs:
+        if len(decoded_items) >= MAX_PRIVATE_ITEMS_PER_PID:
+            break
         if len(sec) < 4:
             continue
         tid = sec[0]
         tname = PRIVATE_TABLE_NAMES.get(tid, f"Private Table 0x{tid:02X}")
         ascii_runs = [
-            m.decode("ascii", errors="ignore")
+            m.decode("ascii", errors="ignore")[:MAX_TEXT_CHARS]
             for m in re.findall(b"[ -~]{5,}", sec)
         ]
         clean_strings = [s for s in ascii_runs if any(c.isalnum() for c in s)]
@@ -486,14 +635,14 @@ def decode_private_sections(secs):
             "table_id_hex": f"0x{tid:02X}",
             "table_name": tname,
             "length": len(sec),
-            "strings": clean_strings[:12],
+            "strings": clean_strings[:MAX_PRIVATE_STRINGS],
             "hex_preview": hex_preview
         })
     return decoded_items
 
 
 def parse_ts_tables(services, global_lcn_cache):
-    ts_tmp = "/tmp/mux_full_capture.ts"
+    ts_tmp = None
     sid_to_name = {s["sid"]: s["name"] for s in services if s.get("sid") is not None}
     sid_to_provider = {}
 
@@ -515,21 +664,19 @@ def parse_ts_tables(services, global_lcn_cache):
     }
 
     try:
-        if os.path.exists(ts_tmp):
-            os.remove(ts_tmp)
-
+        # Unique, exclusively-created (O_EXCL, mode 0600) capture file: no fixed
+        # name in /tmp for another local user to pre-create or symlink.
+        fd, ts_tmp = tempfile.mkstemp(prefix="winterhill-", suffix=".ts")
         t_start = time.monotonic()
-        with open(ts_tmp, "wb") as out_f:
-            # 8.5s capture catches full NIT Actual carousel, TDT & TOT, and clean GOPs for ffprobe
+        with os.fdopen(fd, "wb") as out_f:
+            # The default 8.5s capture catches the full NIT Actual carousel, TDT & TOT, and
+            # clean GOPs for ffprobe; WINTERHILL_CAPTURE_SECONDS changes it.
             subprocess.run(
-                ["timeout", "8.5", "cat", "/dev/dvb/adapter0/dvr0"],
+                ["timeout", f"{CAPTURE_SECONDS:g}", "cat", "/dev/dvb/adapter0/dvr0"],
                 stdout=out_f,
                 stderr=subprocess.DEVNULL
             )
         elapsed = max(0.1, time.monotonic() - t_start)
-
-        if not os.path.exists(ts_tmp):
-            return parsed
 
         with open(ts_tmp, "rb") as f:
             raw = f.read()
@@ -537,32 +684,28 @@ def parse_ts_tables(services, global_lcn_cache):
         # Probe VLC-style codec details via ffprobe
         prog_codecs = probe_codecs_ffprobe(ts_tmp)
 
-        pid_counts = {}
-        total_packets = 0
-        idx = raw.find(b"\x47")
-        n = len(raw)
-        while idx != -1 and idx + 188 <= n:
-            if raw[idx] != 0x47:
-                idx = raw.find(b"\x47", idx + 1)
-                continue
-            pid = ((raw[idx + 1] & 0x1F) << 8) | raw[idx + 2]
-            pid_counts[pid] = pid_counts.get(pid, 0) + 1
-            total_packets += 1
-            idx += 188
+        packets, pids = split_packets(raw)
+        del raw
+        total_packets = int(len(pids))
+        if total_packets:
+            uniq, counts = np.unique(pids, return_counts=True)
+            pid_counts = {int(p): int(c) for p, c in zip(uniq, counts)}
+        else:
+            pid_counts = {}
 
         total_bps = (total_packets * 188 * 8) / elapsed
         null_bps = (pid_counts.get(0x1FFF, 0) * 188 * 8) / elapsed
         parsed["total_mbps"] = round(total_bps / 1e6, 2)
         parsed["null_mbps"] = round(null_bps / 1e6, 2)
 
-        base_secs = extract_sections(raw, {0x0000, 0x0010, 0x0011, 0x0012, 0x0014})
+        base_secs = extract_sections(packets, pids, {0x0000, 0x0010, 0x0011, 0x0012, 0x0014})
 
         # 1. Parse TDT (0x70) and TOT (0x73) separately on PID 0x0014
         for sec in base_secs[0x0014]:
             tid = sec[0]
             if tid == 0x70 and len(sec) >= 8 and not parsed["tdt"]:
                 parsed["tdt"] = decode_mjd_utc(sec[3:8])
-            elif tid == 0x73 and len(sec) >= 12 and not parsed["tot"]:
+            elif tid == 0x73 and len(sec) >= 12 and not parsed["tot"] and section_crc_ok(sec):
                 utc_str = decode_mjd_utc(sec[3:8])
                 offset_str = "UTC+00:00 (GMT)"
                 desc_len = ((sec[8] & 0x0F) << 8) | sec[9]
@@ -580,13 +723,15 @@ def parse_ts_tables(services, global_lcn_cache):
         # 2. Parse SDT Actual (0x42) & SDT Other (0x46) on PID 0x0011
         seen_sdt = set()
         for sec in base_secs[0x0011]:
+            if len(seen_sdt) >= MAX_SDT_ENTRIES:
+                break
             tid = sec[0]
-            if tid not in (0x42, 0x46) or len(sec) < 15:
+            if tid not in (0x42, 0x46) or len(sec) < 15 or not section_crc_ok(sec):
                 continue
             ts_id = (sec[3] << 8) | sec[4]
             p = 11
             end = len(sec) - 4
-            while p + 5 <= end:
+            while p + 5 <= end and len(seen_sdt) < MAX_SDT_ENTRIES:
                 sid = (sec[p] << 8) | sec[p + 1]
                 eit_sched = bool(sec[p + 2] & 0x02)
                 eit_pf = bool(sec[p + 2] & 0x01)
@@ -602,13 +747,14 @@ def parse_ts_tables(services, global_lcn_cache):
                     tag = sec[dp]
                     ln = sec[dp + 1]
                     if tag == 0x48 and dp + 2 + ln <= dp_end and ln >= 3:
+                        desc_end = dp + 2 + ln
                         stype = sec[dp + 2]
                         prov_len = sec[dp + 3]
-                        prov = decode_dvb_text(sec[dp + 4:dp + 4 + prov_len])
+                        prov = decode_dvb_text(sec[dp + 4:min(dp + 4 + prov_len, desc_end)])
                         sname_pos = dp + 4 + prov_len
-                        if sname_pos < dp + 2 + ln:
+                        if sname_pos < desc_end:
                             sname_len = sec[sname_pos]
-                            sname = decode_dvb_text(sec[sname_pos + 1:sname_pos + 1 + sname_len])
+                            sname = decode_dvb_text(sec[sname_pos + 1:min(sname_pos + 1 + sname_len, desc_end)])
                     dp += 2 + ln
 
                 if sname:
@@ -642,7 +788,7 @@ def parse_ts_tables(services, global_lcn_cache):
         # 3. Parse PAT (table_id 0x00)
         pat_map = {}
         for sec in base_secs[0x0000]:
-            if sec[0] != 0x00 or len(sec) < 12:
+            if sec[0] != 0x00 or len(sec) < 12 or not section_crc_ok(sec):
                 continue
             ts_id = (sec[3] << 8) | sec[4]
             p = 8
@@ -650,7 +796,8 @@ def parse_ts_tables(services, global_lcn_cache):
             while p + 4 <= end:
                 prog_num = (sec[p] << 8) | sec[p + 1]
                 pmt_pid = ((sec[p + 2] & 0x1F) << 8) | sec[p + 3]
-                pat_map[prog_num] = {"ts_id": ts_id, "program_number": prog_num, "pmt_pid": pmt_pid}
+                if prog_num in pat_map or len(pat_map) < MAX_PROGRAMS_PER_MUX:
+                    pat_map[prog_num] = {"ts_id": ts_id, "program_number": prog_num, "pmt_pid": pmt_pid}
                 p += 4
 
         pmt_pids_to_sid = {}
@@ -687,14 +834,17 @@ def parse_ts_tables(services, global_lcn_cache):
         private_pid_services = {}
 
         if pmt_pids_to_sid:
-            pmt_secs = extract_sections(raw, set(pmt_pids_to_sid.keys()))
+            pmt_secs = extract_sections(packets, pids, set(pmt_pids_to_sid.keys()))
             seen_pmt_sids = set()
             for p_pid, secs in pmt_secs.items():
                 for sec in secs:
                     if sec[0] != 0x02 or len(sec) < 16:
                         continue
                     prog_num = (sec[3] << 8) | sec[4]
-                    if prog_num in seen_pmt_sids:
+                    # Only accept a PMT that the PAT actually points at, once per program.
+                    if prog_num in seen_pmt_sids or prog_num not in pmt_pids_to_sid.get(p_pid, ()):
+                        continue
+                    if not section_crc_ok(sec):
                         continue
                     seen_pmt_sids.add(prog_num)
                     pcr_pid = ((sec[8] & 0x1F) << 8) | sec[9]
@@ -706,7 +856,7 @@ def parse_ts_tables(services, global_lcn_cache):
                     svc_prov = sid_to_provider.get(prog_num, "-")
                     av_pids = set()
 
-                    while p + 5 <= end:
+                    while p + 5 <= end and len(streams) < MAX_STREAMS_PER_PMT:
                         stype = sec[p]
                         es_pid = ((sec[p + 1] & 0x1F) << 8) | sec[p + 2]
                         es_info_len = ((sec[p + 3] & 0x0F) << 8) | sec[p + 4]
@@ -735,8 +885,7 @@ def parse_ts_tables(services, global_lcn_cache):
                             "stream_type_hex": f"0x{stype:02X}",
                             "description": stype_desc,
                             "language": lang or "-",
-                            "kbps": es_kbps,
-                            "private_decoded": []
+                            "kbps": es_kbps
                         })
 
                         if stype == 0x05:
@@ -771,11 +920,11 @@ def parse_ts_tables(services, global_lcn_cache):
             parsed["pmt"].sort(key=lambda x: x["program_number"])
 
         if private_pid_services:
-            priv_secs = extract_sections(raw, set(private_pid_services.keys()))
-            priv_by_pid = {}
+            # Decoded once per PID and stored only here; the dashboard looks it up
+            # by PID rather than every stream carrying its own copy.
+            priv_secs = extract_sections(packets, pids, set(private_pid_services.keys()))
             for p_pid in sorted(private_pid_services.keys()):
                 decoded_list = decode_private_sections(priv_secs.get(p_pid, []))
-                priv_by_pid[p_pid] = decoded_list
                 kbps = round((pid_counts.get(p_pid, 0) * 188 * 8) / elapsed / 1000.0, 1)
                 parsed["private_sections"].append({
                     "pid": p_pid,
@@ -785,19 +934,15 @@ def parse_ts_tables(services, global_lcn_cache):
                     "tables": decoded_list
                 })
 
-            for pmt_entry in parsed["pmt"]:
-                for st in pmt_entry["streams"]:
-                    if st["es_pid"] in priv_by_pid:
-                        st["private_decoded"] = priv_by_pid[st["es_pid"]]
-
         # 5. Parse NIT Actual (0x40) & NIT Other (0x41) including Guard Interval & Code Rate
         gi_map = {0: "1/32", 1: "1/16", 2: "1/8", 3: "1/4"}
         cr_map = {0: "1/2", 1: "2/3", 2: "3/4", 3: "5/6", 4: "7/8"}
         seen_ts_nit = set()
+        lcn_entries = {}
 
         for sec in base_secs[0x0010]:
             tid = sec[0]
-            if tid not in (0x40, 0x41) or len(sec) < 16:
+            if tid not in (0x40, 0x41) or len(sec) < 16 or not section_crc_ok(sec):
                 continue
             net_id = (sec[3] << 8) | sec[4]
             if tid == 0x40:
@@ -848,50 +993,67 @@ def parse_ts_tables(services, global_lcn_cache):
                         cr_str = f"HP {cr_map.get(cr_hp, '-')}"
                         if (sec[dp + 7] >> 3) & 0x07 != 0:
                             cr_str += f" / LP {cr_map.get(cr_lp, '-')}"
-                    elif tag == 0x7F and ln >= 1 and sec[dp + 2] == 0x04:
-                        # DVB-T2 delivery system descriptor (extension tag 0x04)
-                        freq_mhz = "586.0 MHz (DVB-T2)"
-                        bw_str = "8 MHz"
-                        const_str = "256-QAM (OFDM)"
-                        gi_str = "1/128 (32K)"
-                        cr_str = "2/3"
+                    elif tag == 0x7F and ln >= 1 and dp + 2 + ln <= dp_end and sec[dp + 2] == 0x04:
+                        # DVB-T2 delivery system descriptor (EN 300 468, extension tag 0x04):
+                        # ext_tag, plp_id, T2_system_id(16), then optionally
+                        # SISO/MISO(2) bandwidth(4) reserved(2), guard_interval(3)
+                        # transmission_mode(3) other_frequency_flag(1) tfs_flag(1),
+                        # then a cell loop. Constellation and code rate are per-PLP
+                        # (L1 signalling) and are not carried in the NIT.
+                        const_str = const_str or "DVB-T2 (per-PLP)"
+                        cr_str = cr_str or "DVB-T2 (per-PLP)"
+                        if ln >= 6:
+                            bw_code = (sec[dp + 6] >> 2) & 0x0F
+                            bw_str = {0: "8 MHz", 1: "7 MHz", 2: "6 MHz", 3: "5 MHz",
+                                      4: "10 MHz", 5: "1.712 MHz"}.get(bw_code, "")
+                            gi_code = (sec[dp + 7] >> 5) & 0x07
+                            tx_mode = (sec[dp + 7] >> 2) & 0x07
+                            tfs = sec[dp + 7] & 0x01
+                            gi_s = {0: "1/32", 1: "1/16", 2: "1/8", 3: "1/4", 4: "1/128",
+                                    5: "19/128", 6: "19/256"}.get(gi_code, "-")
+                            mode_s = {0: "2K", 1: "8K", 2: "4K", 3: "1K", 4: "16K", 5: "32K"}.get(tx_mode, "")
+                            gi_str = f"{gi_s} ({mode_s})" if mode_s else gi_s
+                            # First cell: cell_id(16) then centre_frequency(32) when tfs_flag == 0
+                            if not tfs and ln >= 12:
+                                f_raw = (sec[dp + 10] << 24) | (sec[dp + 11] << 16) | (sec[dp + 12] << 8) | sec[dp + 13]
+                                freq_mhz = f"{(f_raw * 10) / 1e6:.1f} MHz"
                     elif tag == 0x83 and dp + 2 + ln <= dp_end:
                         for k in range(0, ln, 4):
                             if dp + 2 + k + 4 <= dp_end:
                                 sid = (sec[dp + 2 + k] << 8) | sec[dp + 3 + k]
                                 vis = bool(sec[dp + 4 + k] & 0x80)
                                 lcn = ((sec[dp + 4 + k] & 0x03) << 8) | sec[dp + 5 + k]
+                                lcn_key = (lcn, sid)
+                                if lcn_key not in lcn_entries and len(lcn_entries) >= MAX_LCN_ENTRIES:
+                                    continue
                                 parsed["lcn_map"][sid] = lcn
                                 global_lcn_cache[sid] = lcn
-                                parsed["nit"]["lcns"].append({
+                                lcn_entries[lcn_key] = {
                                     "lcn": lcn,
                                     "service_id": sid,
                                     "service_name": sid_to_name.get(sid, f"SID {sid}"),
                                     "provider": sid_to_provider.get(sid, "-"),
                                     "ts_id": ts_id,
                                     "visible": vis
-                                })
+                                }
                     dp += 2 + ln
 
                 key = (tid, ts_id)
-                if key not in seen_ts_nit:
+                if key not in seen_ts_nit and len(seen_ts_nit) < MAX_NIT_TRANSPORTS:
                     seen_ts_nit.add(key)
                     parsed["nit"]["transports"].append({
                         "scope": "Actual Network (0x40)" if tid == 0x40 else "Other Network (0x41)",
                         "ts_id": ts_id,
                         "orig_net_id": orig_net_id,
-                        "frequency": freq_mhz or "DVB-T2 / T2 Descriptor",
-                        "bandwidth": bw_str or "8 MHz",
-                        "constellation": const_str or "256-QAM / OFDM",
-                        "guard_interval": gi_str or "1/128 (32K)",
-                        "code_rate": cr_str or "2/3"
+                        "frequency": freq_mhz or "-",
+                        "bandwidth": bw_str or "-",
+                        "constellation": const_str or "-",
+                        "guard_interval": gi_str or "-",
+                        "code_rate": cr_str or "-"
                     })
                 p = dp_end
 
-        dedup_lcns = {}
-        for item in parsed["nit"]["lcns"]:
-            dedup_lcns[(item["lcn"], item["service_id"])] = item
-        parsed["nit"]["lcns"] = sorted(dedup_lcns.values(), key=lambda x: (x["lcn"], x["service_id"]))
+        parsed["nit"]["lcns"] = sorted(lcn_entries.values(), key=lambda x: (x["lcn"], x["service_id"]))
 
         # 6. Parse EIT Present/Following Actual TS (0x4E)
         epg_by_sid = {}
@@ -901,6 +1063,10 @@ def parse_ts_tables(services, global_lcn_cache):
             sid = (sec[3] << 8) | sec[4]
             sec_num = sec[6]
             if sec_num not in (0, 1):
+                continue
+            if sid not in epg_by_sid and len(epg_by_sid) >= MAX_EPG_SERVICES:
+                continue
+            if not section_crc_ok(sec):
                 continue
             p = 14
             end = len(sec) - 4
@@ -917,21 +1083,22 @@ def parse_ts_tables(services, global_lcn_cache):
                 while dp + 2 <= dp_end:
                     tag = sec[dp]
                     ln = sec[dp + 1]
-                    if tag == 0x4D and dp + 2 + ln <= dp_end and ln >= 5:
+                    desc_end = dp + 2 + ln
+                    if tag == 0x4D and desc_end <= dp_end and ln >= 5:
                         ev_len = sec[dp + 5]
-                        title = decode_dvb_text(sec[dp + 6:dp + 6 + ev_len])
+                        title = decode_dvb_text(sec[dp + 6:min(dp + 6 + ev_len, desc_end)])
                         tx_pos = dp + 6 + ev_len
-                        if tx_pos < dp + 2 + ln:
+                        if tx_pos < desc_end:
                             tx_len = sec[tx_pos]
-                            synopsis = decode_dvb_text(sec[tx_pos + 1:tx_pos + 1 + tx_len])
-                    elif tag == 0x4E and dp + 2 + ln <= dp_end and ln >= 6:
+                            synopsis = decode_dvb_text(sec[tx_pos + 1:min(tx_pos + 1 + tx_len, desc_end)])
+                    elif tag == 0x4E and desc_end <= dp_end and ln >= 6 and len(synopsis) < MAX_SYNOPSIS_CHARS:
                         item_len = sec[dp + 6]
                         tx_pos = dp + 7 + item_len
-                        if tx_pos < dp + 2 + ln:
+                        if tx_pos < desc_end:
                             tx_len = sec[tx_pos]
-                            extra = decode_dvb_text(sec[tx_pos + 1:tx_pos + 1 + tx_len])
+                            extra = decode_dvb_text(sec[tx_pos + 1:min(tx_pos + 1 + tx_len, desc_end)])
                             if extra:
-                                synopsis = (synopsis + " " + extra).strip()
+                                synopsis = (synopsis + " " + extra).strip()[:MAX_SYNOPSIS_CHARS]
                     dp += 2 + ln
 
                 lcn_val = parsed["lcn_map"].get(sid, global_lcn_cache.get(sid))
@@ -967,10 +1134,10 @@ def parse_ts_tables(services, global_lcn_cache):
     except Exception as e:
         parsed["error"] = str(e)
     finally:
-        if os.path.exists(ts_tmp):
+        if ts_tmp:
             try:
                 os.remove(ts_tmp)
-            except Exception:
+            except OSError:
                 pass
 
     return parsed
@@ -1015,14 +1182,15 @@ def measure_mux(mux, services, global_lcn_cache):
         return result, psi_si
 
     target_channel = services[0]["name"]
-    zap_proc = subprocess.Popen(
-        ["dvbv5-zap", "-c", CHANNELS_CONF, target_channel, "-P", "-r"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        preexec_fn=os.setsid
-    )
+    zap_proc = None
 
     try:
+        zap_proc = subprocess.Popen(
+            ["dvbv5-zap", "-c", CHANNELS_CONF, target_channel, "-P", "-r"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True
+        )
         time.sleep(1.5)
         femon_out = subprocess.check_output(
             ["dvb-fe-tool", "--femon", "-c", "3"],
@@ -1097,11 +1265,12 @@ def measure_mux(mux, services, global_lcn_cache):
     except Exception as exc:
         result["error"] = str(exc)
     finally:
-        try:
-            os.killpg(os.getpgid(zap_proc.pid), signal.SIGTERM)
-            zap_proc.wait(timeout=2)
-        except Exception:
-            pass
+        if zap_proc is not None:
+            try:
+                os.killpg(os.getpgid(zap_proc.pid), signal.SIGTERM)
+                zap_proc.wait(timeout=2)
+            except Exception:
+                pass
 
     return result, psi_si
 
@@ -1130,7 +1299,7 @@ def generate_charts(results, scan_time_str):
         ax.text(bar.get_x() + bar.get_width() / 2, y_pos, text, ha="center", va="bottom", fontsize=8.5, fontweight="bold")
 
     plt.tight_layout()
-    plt.savefig(os.path.join(STATIC_DIR, "signal_chart.png"))
+    atomic_savefig(fig, os.path.join(STATIC_DIR, "signal_chart.png"))
     plt.close(fig)
 
     cn_vals = [r["cn_db"] if r["cn_db"] is not None else 0.0 for r in results]
@@ -1156,7 +1325,7 @@ def generate_charts(results, scan_time_str):
         ax.text(bar.get_x() + bar.get_width() / 2, (val or 0) + 0.8, text, ha="center", va="bottom", fontsize=8.5, fontweight="bold")
 
     plt.tight_layout()
-    plt.savefig(os.path.join(STATIC_DIR, "cn_chart.png"))
+    atomic_savefig(fig, os.path.join(STATIC_DIR, "cn_chart.png"))
     plt.close(fig)
 
 
@@ -1173,21 +1342,19 @@ def should_log_hourly(scan_time_str):
 
 
 def save_results(results, psi_si_all, tdt_str, tot_str, scan_time_str):
-    with open(LATEST_JSON, "w", encoding="utf-8") as f:
-        json.dump({
-            "last_scan_time": scan_time_str,
-            "tdt_time": tdt_str,
-            "tot_time": tot_str,
-            "results": results
-        }, f, indent=2)
+    atomic_write_json(LATEST_JSON, {
+        "last_scan_time": scan_time_str,
+        "tdt_time": tdt_str,
+        "tot_time": tot_str,
+        "results": results
+    })
 
-    with open(PSI_SI_JSON, "w", encoding="utf-8") as f:
-        json.dump({
-            "last_scan_time": scan_time_str,
-            "tdt_time": tdt_str,
-            "tot_time": tot_str,
-            "muxes": psi_si_all
-        }, f, indent=2)
+    atomic_write_json(PSI_SI_JSON, {
+        "last_scan_time": scan_time_str,
+        "tdt_time": tdt_str,
+        "tot_time": tot_str,
+        "muxes": psi_si_all
+    })
 
     if not should_log_hourly(scan_time_str):
         print(f"[{scan_time_str}] Live dashboard updated (skipping hourly CSV/DB append).")
@@ -1238,7 +1405,30 @@ def save_results(results, psi_si_all, tdt_str, tot_str, scan_time_str):
             ])
 
 
+def acquire_scan_lock():
+    """Return an open lock file if this is the only running scan, else None."""
+    import fcntl
+    lock_f = open(LOCK_PATH, "w")
+    try:
+        fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock_f.close()
+        return None
+    return lock_f
+
+
 def main():
+    lock_f = acquire_scan_lock()
+    if lock_f is None:
+        print("Another scan is still running; skipping this run.")
+        return
+    try:
+        run_scan()
+    finally:
+        lock_f.close()
+
+
+def run_scan():
     scan_time_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     print(f"[{scan_time_str}] Starting Winter Hill 7-multiplex RF + PSI/SI + Codec scan...")
     freq_map = map_channels_from_conf()
